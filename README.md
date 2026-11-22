@@ -1,4 +1,4 @@
-# \# 포스트잇 시스템
+# 포스트잇 시스템
 
 Post\_it System
 
@@ -10,7 +10,7 @@ Visual Studio와 C++ MFC로 개발한 Windows용 메모 프로그램
 
 
 
-\## 주요 기능
+## 주요 기능
 
 * '+ 새 메모' 버튼을 활용하여 새로운 메모 창을 열어 작성
 * 목록에서 저장된 메모를 확인하고, 더블클릭하여 메모 수정
@@ -21,7 +21,7 @@ Visual Studio와 C++ MFC로 개발한 Windows용 메모 프로그램
 
 
 
-\## 개발 환경
+## 개발 환경
 
 * Windows
 * Visual Studio
@@ -29,7 +29,7 @@ Visual Studio와 C++ MFC로 개발한 Windows용 메모 프로그램
 
 
 
-\## 폴더 구성
+## 폴더 구성
 
 * src -- Visual Studio 솔루션, 소스 코드, 화면 리소스
 * docs -- 일정표, 계획서, 회의록 문서
