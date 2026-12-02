@@ -101,20 +101,91 @@ namespace
         return CString(folder) + _T("\\PostitSystemMemos.dat");
     }
 
-    CString MemoPreview(CString text)
+    constexpr int maximumPreviewLines = 5;
+    constexpr UINT maximumListItemHeight = 255;
+
+    int MemoCardLineHeight(CDC& dc, UINT dpi)
     {
-        // 목록에는 첫 줄만 표시하고 전체 내용은 따로 보관한다.
-        text.Trim();
-
-        const int end = text.FindOneOf(_T("\r\n"));
-        if (end >= 0)
-            text = text.Left(end);
-
-        if (text.IsEmpty())
-            text = _T("(빈 메모)");
-
-        return text;
+        TEXTMETRIC metrics = {};
+        dc.GetTextMetrics(&metrics);
+        return metrics.tmHeight + MulDiv(2, dpi, 96);
     }
+
+    std::vector<CString> MakeMemoPreview(CString text, const CString& searchText)
+    {
+        text.Replace(_T("\r\n"), _T("\n"));
+        text.Replace(_T('\r'), _T('\n'));
+        CString trimmed(text);
+        trimmed.Trim();
+        if (trimmed.IsEmpty())
+            return { _T("(빈 메모)") };
+
+        std::vector<CString> lines;
+        int firstLine = 0;
+        if (!searchText.IsEmpty())
+        {
+            CString lowerText(text);
+            lowerText.MakeLower();
+            const int match = lowerText.Find(searchText);
+            int lineCount = 0;
+            for (int i = 0; i < match; ++i)
+            {
+                if (text[i] == _T('\n'))
+                {
+                    firstLine = i + 1;
+                    ++lineCount;
+                }
+            }
+            if (lineCount < maximumPreviewLines)
+                firstLine = 0;
+        }
+
+        for (int start = firstLine; lines.size() < maximumPreviewLines;)
+        {
+            const int end = text.Find(_T('\n'), start);
+            CString line = end < 0 ? text.Mid(start) : text.Mid(start, end - start);
+            line.Replace(_T("\t"), _T("    "));
+            lines.push_back(std::move(line));
+            if (end < 0)
+                break;
+            start = end + 1;
+        }
+
+        return lines;
+    }
+
+    void DrawMemoPreviewLine(CDC& dc, CString line, const CString& searchText, CRect area)
+    {
+        CString lowerLine(line);
+        lowerLine.MakeLower();
+        int match = searchText.IsEmpty() ? -1 : lowerLine.Find(searchText);
+        const int ellipsisWidth = dc.GetTextExtent(_T("...")).cx;
+        if (match >= 0 && dc.GetTextExtent(line).cx > area.Width() &&
+            dc.GetTextExtent(line.Left(match + searchText.GetLength())).cx +
+                ellipsisWidth > area.Width())
+        {
+            // 긴 줄 끝에서 일치하면 일치한 부분부터 보여준다.
+            line = line.Mid(match);
+            lowerLine = lowerLine.Mid(match);
+            match = 0;
+        }
+
+        const int textRight = dc.GetTextExtent(line).cx > area.Width()
+            ? area.right - ellipsisWidth : area.right;
+        for (; match >= 0; match = lowerLine.Find(searchText, match + searchText.GetLength()))
+        {
+            const int left = area.left + dc.GetTextExtent(line.Left(match)).cx;
+            if (left >= textRight)
+                break;
+            const int right = area.left +
+                dc.GetTextExtent(line.Left(match + searchText.GetLength())).cx;
+            const CRect highlight(left, area.top, right < textRight ? right : textRight, area.bottom);
+            dc.FillSolidRect(highlight, RGB(255, 239, 79));
+        }
+
+        dc.DrawText(line, area, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
 }
 
 // 시스템 메뉴의 '정보...'를 누르면 열리는 기본 대화 상자
@@ -130,6 +201,7 @@ BEGIN_MESSAGE_MAP(CPostitSystemProjectDlg, CDialogEx)
     ON_WM_SYSCOMMAND()
     ON_WM_PAINT()
     ON_WM_DRAWITEM()
+    ON_WM_MEASUREITEM()
     ON_WM_QUERYDRAGICON()
     ON_WM_GETMINMAXINFO()
     ON_WM_CLOSE()
@@ -140,6 +212,7 @@ BEGIN_MESSAGE_MAP(CPostitSystemProjectDlg, CDialogEx)
     ON_MESSAGE(WM_MEMO_COMMITTED, &CPostitSystemProjectDlg::OnMemoCommitted)
     ON_MESSAGE(WM_MEMO_DELETED, &CPostitSystemProjectDlg::OnMemoDeleted)
     ON_LBN_DBLCLK(IDC_LIST_MEMOS, &CPostitSystemProjectDlg::OnMemoListDoubleClick)
+    ON_EN_CHANGE(IDC_EDIT_SEARCH, &CPostitSystemProjectDlg::OnSearchChanged)
     ON_BN_CLICKED(IDC_BUTTON_DELETE_SELECTED, &CPostitSystemProjectDlg::OnBnClickedButtonDeleteSelected)
 END_MESSAGE_MAP()
 
@@ -174,13 +247,10 @@ BOOL CPostitSystemProjectDlg::OnInitDialog()
 
     SetIcon(m_hIcon, TRUE);   // 큰 아이콘
     SetIcon(m_hIcon, FALSE);  // 작은 아이콘
-    if (CWnd* list = GetDlgItem(IDC_LIST_MEMOS))
-    {
-        const UINT dpi = ::GetDpiForWindow(list->GetSafeHwnd());
-        list->SendMessage(LB_SETITEMHEIGHT, 0, MulDiv(56, dpi, 96));
-    }
-
+    SendDlgItemMessage(IDC_EDIT_SEARCH, EM_SETCUEBANNER, FALSE,
+        reinterpret_cast<LPARAM>(L"메모 검색"));
     LoadMemos();
+    RefreshMemoList();
 
     // 여기서는 목록 창만 초기화한다.
     // 메모 창은 아래의 + 새 메모 버튼 함수에서 만든다.
@@ -233,17 +303,86 @@ void CPostitSystemProjectDlg::OnBnClickedButtonNewMemo()
     OpenMemo(-1);  // 내용이 비어 있는 새 메모
 }
 
-void CPostitSystemProjectDlg::OnMemoListDoubleClick()
+int CPostitSystemProjectDlg::GetSelectedMemoIndex() const
 {
     CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
     if (list == nullptr)
+        return -1;
+
+    const LRESULT row = list->SendMessage(LB_GETCURSEL);
+    if (row < 0 || static_cast<size_t>(row) >= m_visibleMemoIndices.size())
+        return -1;
+
+    return m_visibleMemoIndices[row];
+}
+
+void CPostitSystemProjectDlg::OnMemoListDoubleClick()
+{
+    const int memoIndex = GetSelectedMemoIndex();
+    if (memoIndex >= 0)
+        OpenMemo(memoIndex);
+}
+
+void CPostitSystemProjectDlg::OnSearchChanged()
+{
+    const int selectedMemoIndex = GetSelectedMemoIndex();
+    GetDlgItemText(IDC_EDIT_SEARCH, m_searchText);
+    m_searchText.Trim();
+    m_searchText.MakeLower();
+    RefreshMemoList(selectedMemoIndex);
+}
+
+void CPostitSystemProjectDlg::RefreshMemoList(int selectedMemoIndex)
+{
+    CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
+    CWnd* emptyMessage = GetDlgItem(IDC_EMPTY_MESSAGE);
+    if (list == nullptr || emptyMessage == nullptr)
         return;
 
-    // 현재 선택한 목록 줄의 번호를 가져온다.
-    const LRESULT selected = list->SendMessage(LB_GETCURSEL);
+    m_visibleMemoIndices.reserve(m_memos.size());
+    list->SetRedraw(FALSE);
+    list->SendMessage(LB_RESETCONTENT);
+    m_visibleMemoIndices.clear();
 
-    if (selected != LB_ERR)
-        OpenMemo(static_cast<int>(selected));
+    bool listError = false;
+    for (size_t index = 0; index < m_memos.size(); ++index)
+    {
+        const MemoData& memo = m_memos[index];
+        if (!m_searchText.IsEmpty())
+        {
+            CString searchable(memo.text);
+            searchable.MakeLower();
+            if (searchable.Find(m_searchText) < 0)
+                continue;
+        }
+
+        // LB_ADDSTRING에서 이 항목의 높이를 즉시 요청하므로 원본 번호를 먼저 등록한다.
+        m_visibleMemoIndices.push_back(static_cast<int>(index));
+        const LRESULT row = list->SendMessage(LB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(memo.text.GetString()));
+        if (row == LB_ERR || row == LB_ERRSPACE)
+        {
+            m_visibleMemoIndices.pop_back();
+            listError = true;
+            break;
+        }
+
+        if (static_cast<int>(index) == selectedMemoIndex)
+            list->SendMessage(LB_SETCURSEL, row);
+    }
+
+    const bool hasMatches = !m_visibleMemoIndices.empty();
+    if (!hasMatches)
+    {
+        emptyMessage->SetWindowText(listError ? _T("메모 목록을 표시할 수 없습니다.") :
+            m_searchText.IsEmpty() ? _T("아직 메모가 없어요.\n위에 [+ 새 메모]를 눌러 메모를 추가해보세요.") :
+            _T("검색 결과가 없습니다."));
+    }
+
+    list->SetRedraw(TRUE);
+    list->ShowWindow(hasMatches ? SW_SHOW : SW_HIDE);
+    emptyMessage->ShowWindow(hasMatches ? SW_HIDE : SW_SHOW);
+    list->Invalidate(FALSE);
 }
 
 void CPostitSystemProjectDlg::OpenMemo(int memoIndex)
@@ -336,53 +475,23 @@ void CPostitSystemProjectDlg::OpenMemo(int memoIndex)
 LRESULT CPostitSystemProjectDlg::OnMemoCommitted(
     WPARAM memoNumber, LPARAM lParam)
 {
-    MemoData data = *reinterpret_cast<const MemoData*>(lParam);
-
-    CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
-    CWnd* emptyMessage = GetDlgItem(IDC_EMPTY_MESSAGE);
-    if (list == nullptr || emptyMessage == nullptr)
+    if (lParam == 0 || memoNumber > m_memos.size())
         return 0;
 
-    // 목록에 표시할 첫 줄을 만든다.
-    const CString preview = MemoPreview(data.text);
-
-    const LPARAM previewText =
-        reinterpret_cast<LPARAM>(preview.GetString());
-
+    const size_t index = memoNumber == 0 ? m_memos.size() : memoNumber - 1;
+    MemoData data = *reinterpret_cast<const MemoData*>(lParam);
     if (memoNumber == 0)
     {
-        // 새 메모라면 목록 맨 아래에 추가한다.
-        const LRESULT row = list->SendMessage(LB_ADDSTRING, 0, previewText);
-        if (row == LB_ERR || row == LB_ERRSPACE)
-            return 0;
-
         UpdateMemoTimestamp(data, nullptr);
-        m_memos.push_back(data);
+        m_memos.push_back(std::move(data));
     }
     else
     {
-        // 기존 메모라면 같은 줄의 미리보기와 전체 내용을 갱신한다.
-        const size_t index = static_cast<size_t>(memoNumber - 1);
-        if (index >= m_memos.size())
-            return 0;
-
-        const LRESULT row =
-            list->SendMessage(LB_INSERTSTRING, static_cast<WPARAM>(index),
-                previewText);
-
-        if (row == LB_ERR || row == LB_ERRSPACE)
-            return 0;
-
-        // 새 미리보기가 같은 위치에 들어가면, 이전 줄은 한 칸 아래로 밀린다.
-        list->SendMessage(LB_DELETESTRING, static_cast<WPARAM>(index + 1));
-        list->SendMessage(LB_SETCURSEL, static_cast<WPARAM>(index));
         UpdateMemoTimestamp(data, &m_memos[index]);
-        m_memos[index] = data;
+        m_memos[index] = std::move(data);
     }
 
-    emptyMessage->ShowWindow(SW_HIDE);
-    list->ShowWindow(SW_SHOW);
-    list->Invalidate(FALSE);
+    RefreshMemoList(static_cast<int>(index));
 
     if (!SaveMemos())
         AfxMessageBox(_T("메모를 파일에 저장하지 못했습니다."));
@@ -391,19 +500,10 @@ LRESULT CPostitSystemProjectDlg::OnMemoCommitted(
 }
 LRESULT CPostitSystemProjectDlg::OnMemoDeleted(WPARAM wParam, LPARAM)
 {
-    CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
-    CWnd* emptyMessage = GetDlgItem(IDC_EMPTY_MESSAGE);
-
-    if (list == nullptr || emptyMessage == nullptr ||
-        wParam >= m_memos.size())
+    if (wParam >= m_memos.size())
         return 0;
 
     const int index = static_cast<int>(wParam);
-
-    // 화면의 목록과 메모 원문에서 같은 항목을 지운다.
-    if (list->SendMessage(LB_DELETESTRING, wParam, 0) == LB_ERR)
-        return 0;
-
     m_memos.erase(m_memos.begin() + index);
 
     // 지운 줄 아래의 메모는 한 칸씩 올라오므로,
@@ -414,14 +514,7 @@ LRESULT CPostitSystemProjectDlg::OnMemoDeleted(WPARAM wParam, LPARAM)
             memo->SetMemoIndex(memo->GetMemoIndex() - 1);
     }
 
-    // 마지막 메모가 지워졌다면 처음의 안내 문구를 보여준다.
-    if (m_memos.empty())
-    {
-        list->ShowWindow(SW_HIDE);
-        emptyMessage->ShowWindow(SW_SHOW);
-    }
-
-    list->Invalidate(FALSE);
+    RefreshMemoList();
 
     if (!SaveMemos())
         AfxMessageBox(_T("메모를 파일에 저장하지 못했습니다."));
@@ -431,14 +524,8 @@ LRESULT CPostitSystemProjectDlg::OnMemoDeleted(WPARAM wParam, LPARAM)
 void CPostitSystemProjectDlg::OnBnClickedButtonDeleteSelected()
 {
     // TODO: 여기에 컨트롤 알림 처리기 코드를 추가합니다.
-    CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
-    if (list == nullptr)
-        return;
-
-    // 목록에서 파란색으로 선택된 줄 번호를 가져온다.
-    const LRESULT selected = list->SendMessage(LB_GETCURSEL);
-
-    if (selected == LB_ERR)
+    const int selected = GetSelectedMemoIndex();
+    if (selected < 0)
     {
         AfxMessageBox(_T("삭제할 메모를 목록에서 선택해 주세요."));
         return;
@@ -457,7 +544,7 @@ void CPostitSystemProjectDlg::OnBnClickedButtonDeleteSelected()
     for (const auto& memo : m_memoWindows)
     {
         if (memo->GetSafeHwnd() &&
-            memo->GetMemoIndex() == static_cast<int>(selected))
+            memo->GetMemoIndex() == selected)
         {
             openMemo = memo.get();
             break;
@@ -650,34 +737,7 @@ void CPostitSystemProjectDlg::LoadMemos()
         return;
     }
 
-    CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
-    CWnd* emptyMessage = GetDlgItem(IDC_EMPTY_MESSAGE);
-    if (list == nullptr || emptyMessage == nullptr)
-    {
-        m_canSaveMemos = false;
-        return;
-    }
-
-    // 편집 창은 열지 않고 목록에 미리보기만 넣는다.
-    for (const MemoData& memo : loaded)
-    {
-        const CString preview = MemoPreview(memo.text);
-        const LRESULT row = list->SendMessage(LB_ADDSTRING, 0,
-            reinterpret_cast<LPARAM>(preview.GetString()));
-
-        if (row == LB_ERR || row == LB_ERRSPACE)
-        {
-            list->SendMessage(LB_RESETCONTENT);
-            m_canSaveMemos = false;
-            AfxMessageBox(_T("메모를 목록에 표시하지 못했습니다."));
-            return;
-        }
-    }
-
     m_memos.swap(loaded);
-    list->Invalidate(FALSE);
-    list->ShowWindow(m_memos.empty() ? SW_HIDE : SW_SHOW);
-    emptyMessage->ShowWindow(m_memos.empty() ? SW_SHOW : SW_HIDE);
 }
 
 void CPostitSystemProjectDlg::OnGetMinMaxInfo(MINMAXINFO* info)
@@ -703,6 +763,34 @@ void CPostitSystemProjectDlg::OnGetMinMaxInfo(MINMAXINFO* info)
         info->ptMinTrackSize.y = height;
 }
 
+void CPostitSystemProjectDlg::OnMeasureItem(
+    int controlId, LPMEASUREITEMSTRUCT measure)
+{
+    if (controlId != IDC_LIST_MEMOS || measure->CtlType != ODT_LISTBOX)
+    {
+        CDialogEx::OnMeasureItem(controlId, measure);
+        return;
+    }
+
+    CWnd* list = GetDlgItem(IDC_LIST_MEMOS);
+    if (list == nullptr || measure->itemID >= m_visibleMemoIndices.size())
+        return;
+
+    const MemoData& memo = m_memos[m_visibleMemoIndices[measure->itemID]];
+    const int lineCount = static_cast<int>(MakeMemoPreview(memo.text, m_searchText).size());
+    const UINT dpi = ::GetDpiForWindow(list->GetSafeHwnd());
+    CClientDC dc(list);
+    CFont* font = list->GetFont();
+    CFont* previousFont = font ? dc.SelectObject(font) : nullptr;
+    const int lineHeight = MemoCardLineHeight(dc, dpi);
+    if (previousFont)
+        dc.SelectObject(previousFont);
+
+    // 본문 줄 수에 날짜 한 줄과 카드 여백을 더한다.
+    const UINT height = (lineCount + 1) * lineHeight + MulDiv(22, dpi, 96);
+    measure->itemHeight = height < maximumListItemHeight ? height : maximumListItemHeight;
+}
+
 void CPostitSystemProjectDlg::OnDrawItem(
     int controlId, LPDRAWITEMSTRUCT draw)
 {
@@ -717,8 +805,7 @@ void CPostitSystemProjectDlg::OnDrawItem(
     CRect row(draw->rcItem);
     dc->FillSolidRect(row, ::GetSysColor(COLOR_WINDOW));
 
-    if (draw->itemID == static_cast<UINT>(-1) ||
-        draw->itemID >= m_memos.size())
+    if (draw->itemID >= m_visibleMemoIndices.size())
         return;
 
     // 카드 영역을 조금 줄여서 카드 사이에 여백을 만든다.
@@ -728,7 +815,7 @@ void CPostitSystemProjectDlg::OnDrawItem(
     if (card.IsRectEmpty())
         return;
 
-    const MemoData& memo = m_memos[draw->itemID];
+    const MemoData& memo = m_memos[m_visibleMemoIndices[draw->itemID]];
 
     // 기본 흰색 메모는 목록에서 연한 파랑으로 표시한다.
     const COLORREF background = memo.color == RGB(255, 255, 255)
@@ -755,29 +842,29 @@ void CPostitSystemProjectDlg::OnDrawItem(
         ::SelectObject(draw->hDC, font);
 
     dc->SetBkMode(TRANSPARENT);
+    const int lineHeight = MemoCardLineHeight(*dc, dpi);
+    textRect.DeflateRect(0, MulDiv(6, dpi, 96));
+
     const CString timeLabel = MemoTimeLabel(memo.savedAt);
     if (!timeLabel.IsEmpty())
     {
-        const int width = dc->GetTextExtent(timeLabel).cx;
-        const int gap = MulDiv(12, dpi, 96);
-
-        // 날짜 영역을 오른쪽에 확보하고, 왼쪽 글자가 겹치지 않게 한다.
-        if (textRect.Width() > width + 3 * gap)
-        {
-            CRect timeRect = textRect;
-            timeRect.left = timeRect.right - width;
-            dc->SetTextColor(RGB(69, 83, 102));
-            dc->DrawText(timeLabel, timeRect,
-                DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-            textRect.right = timeRect.left - gap;
-        }
+        CRect timeRect = textRect;
+        timeRect.bottom = timeRect.top + lineHeight;
+        dc->SetTextColor(RGB(69, 83, 102));
+        dc->DrawText(timeLabel, timeRect, DT_SINGLELINE | DT_RIGHT | DT_NOPREFIX);
     }
 
     dc->SetTextColor(RGB(30, 40, 54));
-
-    // 긴 첫 줄은 카드 안에서 말줄임표로 표시한다.
-    dc->DrawText(MemoPreview(memo.text), textRect,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    CRect lineRect = textRect;
+    lineRect.top += lineHeight;
+    lineRect.bottom = lineRect.top + lineHeight;
+    for (const CString& line : MakeMemoPreview(memo.text, m_searchText))
+    {
+        if (lineRect.bottom > textRect.bottom)
+            break;
+        DrawMemoPreviewLine(*dc, line, m_searchText, lineRect);
+        lineRect.OffsetRect(0, lineHeight);
+    }
 
     dc->RestoreDC(savedDC);
 }

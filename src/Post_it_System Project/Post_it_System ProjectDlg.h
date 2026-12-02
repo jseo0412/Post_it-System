@@ -22,6 +22,7 @@ protected:
     // MFC에서 대화 상자와 컨트롤의 데이터를 연결하는 함수들
     BOOL OnInitDialog() override;
     afx_msg void OnDrawItem(int controlId, LPDRAWITEMSTRUCT draw);
+    afx_msg void OnMeasureItem(int controlId, LPMEASUREITEMSTRUCT measure);
     void OnCancel() override;
     afx_msg void OnClose();
 
@@ -33,6 +34,7 @@ protected:
     // 목록 창의 + 새 메모 버튼을 눌렀을 때 실행된다.
     afx_msg void OnBnClickedButtonNewMemo();
     afx_msg void OnMemoListDoubleClick();
+    afx_msg void OnSearchChanged();
     afx_msg void OnGetMinMaxInfo(MINMAXINFO* info);
     void OpenMemo(int memoIndex);
 
@@ -49,6 +51,11 @@ private:
     afx_msg LRESULT OnMemoCommitted(WPARAM wParam, LPARAM lParam);
     afx_msg LRESULT OnMemoDeleted(WPARAM wParam, LPARAM lParam);
     std::vector<MemoData> m_memos;
+    CString m_searchText;
+    // 화면의 목록 행을 m_memos의 원본 인덱스와 연결한다.
+    std::vector<int> m_visibleMemoIndices;
+    void RefreshMemoList(int selectedMemoIndex = -1);
+    int GetSelectedMemoIndex() const;
     bool SaveMemos();
     bool SaveMemos(const std::vector<MemoData>& memos);
     bool CollectPendingMemos(std::vector<MemoData>& pending) const;
